@@ -2911,9 +2911,8 @@ def test_arc_shared_prefix_does_not_rescan_owners():
     assert output is not None
     assert output.evicted_keys == [*k_tails, k_shared]
     assert manager.lookup(k_newer, r_newer) is LookupResult.HIT
-    # Once in take_tail() (resumed via owner_iters) and once in _release_running().
-    assert CountingOwners.calls == 2
-    assert CountingOwners.steps == 2 * num_sharers
+    assert CountingOwners.calls == 1
+    assert CountingOwners.steps == num_sharers
 
 
 def test_arc_sharer_finishing_promotes_shared_t1_without_corrupting_writer():
