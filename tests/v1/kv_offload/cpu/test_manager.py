@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, partialmethod
 
 import numpy as np
 import pytest
@@ -2911,6 +2911,7 @@ def test_arc_shared_prefix_does_not_rescan_owners():
     assert output is not None
     assert output.evicted_keys == [*k_tails, k_shared]
     assert manager.lookup(k_newer, r_newer) is LookupResult.HIT
+    # Once in take_tail() (resumed via owner_iters).
     assert CountingOwners.calls == 1
     assert CountingOwners.steps == num_sharers
 
@@ -2953,6 +2954,148 @@ def test_arc_sharer_finishing_promotes_shared_t1_without_corrupting_writer():
     assert output is not None
     assert output.evicted_keys == [k2]
     manager.on_request_finished(writer)
+
+
+class _CountingEntries(list[tuple[int, OffloadKey]]):
+    def __init__(self, entries: Iterable[tuple[int, OffloadKey]]) -> None:
+        super().__init__(entries)
+        self.reads = self.mutations = 0
+        self.key_reads: Counter[OffloadKey] = Counter()
+
+    def __getitem__(self, index):
+        self.reads += 1
+        entry = super().__getitem__(index)
+        if not isinstance(index, slice):
+            self.key_reads[entry[1]] += 1
+        return entry
+
+    def __iter__(self):
+        self.reads += 1
+        return super().__iter__()
+
+    def _mutate(self, method, *args):
+        self.mutations += 1
+        return method(self, *args)
+
+    __setitem__ = partialmethod(_mutate, list.__setitem__)
+    __delitem__ = partialmethod(_mutate, list.__delitem__)
+    remove = partialmethod(_mutate, list.remove)
+    pop = partialmethod(_mutate, list.pop)
+
+
+@pytest.mark.parametrize("staggered", [False, True])
+def test_arc_shared_prefix_promotion_does_not_touch_surviving_owners(staggered):
+    manager = make_cpu_manager(num_chunks=4, cache_policy="arc")
+    policy = manager._policy
+    assert isinstance(policy, ARCCachePolicy)
+    k0, k1, t0, t1 = to_keys([0, 1, 2, 3])
+    trigger = StoreTrigger.ON_COMPUTE
+    owners = []
+    for i, tail in enumerate((t0, t1)):
+        req = make_req_context(f"r{i}")
+        keys = [k0, k1, tail]
+        for pos, key in enumerate(keys, 1):
+            req.set_offload_key_position(key, pos * 16)
+        assert manager.prepare_store(keys, req, trigger=trigger) is not None
+        manager.complete_store([tail] if i else keys, req, trigger=trigger)
+        state = policy._running_by_request[req.req_id]
+        state.entries = entries = _CountingEntries(state.entries)
+        owners.append((req.req_id, entries))
+    for i, keys in enumerate(([k0], [k1]) if staggered else ([k0, k1],)):
+        short = make_req_context(f"short-{i}")
+        for pos, key in enumerate(keys, 1):
+            short.set_offload_key_position(key, pos * 16)
+        manager.prepare_load(keys, short)
+        manager.complete_load(keys, short)
+        manager.on_request_finished(short)
+        for req_id, entries in owners:
+            assert policy._running_by_request[req_id].entries is entries
+            assert entries.reads == entries.mutations == 0
+    assert set(policy.t2) == {k0, k1}
+    output = manager.prepare_store(
+        to_keys([4, 5]), make_req_context("pressure"), trigger=trigger
+    )
+    assert output is not None and output.evicted_keys == [t0, t1]
+
+
+def test_arc_failed_evict_compacts_promoted_stale_entries():
+    head, middle, stale_a, stale_b, tail = keys = to_keys([0, 1, 2, 3, 4])
+    policy, writer = ARCCachePolicy(5), make_req_context("writer")
+    for i, key in enumerate(keys):
+        writer.set_offload_key_position(key, (i + 1) * 16)
+        chunk = ChunkStatus(i)
+        chunk.ref_cnt = int(key == tail)
+        policy.insert(key, chunk, writer)
+    state = policy._running_by_request[writer.req_id]
+    state.entries = entries = _CountingEntries(state.entries)
+    short, stale = make_req_context("short"), [stale_a, stale_b]
+    for pos, key in enumerate(stale, 1):
+        short.set_offload_key_position(key, pos * 16)
+    policy.on_request_access(stale, short)
+    # Protect promoted T2 keys so evict(3) cannot fall back to T2 and returns None.
+    protected = set(stale)
+    policy.on_request_finished((stale,), set(), protected, short)
+    for _ in range(3):
+        assert policy.evict(3, protected) is None
+        assert entries.key_reads[stale_a] == entries.key_reads[stale_b] == 1
+        assert list(entries) == [(16, head), (32, middle), (80, tail)]
+        assert policy._running_by_request[writer.req_id].entries is entries
+
+
+def test_arc_failed_evict_compacts_stale_entry_shadowed_by_selected_key():
+    head, moved, pin = to_keys([0, 1, 2])
+    policy = ARCCachePolicy(3)
+    r1, r2 = make_req_context("r1"), make_req_context("r2")
+    for pos, key in enumerate((head, moved, pin), 1):
+        r1.set_offload_key_position(key, pos * 16)
+    r2.set_offload_key_position(moved, 16)
+    head_chunk, moved_chunk, pinned_chunk = map(ChunkStatus, range(3))
+    head_chunk.ref_cnt = moved_chunk.ref_cnt = 0
+    pinned_chunk.ref_cnt = 1
+    policy.insert(moved, moved_chunk, r1)
+    policy.remove(moved)
+    policy.insert(moved, moved_chunk, r2)
+    policy.insert(head, head_chunk, r1)
+    policy.insert(pin, pinned_chunk, r1)
+    state = policy._running_by_request[r1.req_id]
+    state.entries = entries = _CountingEntries(state.entries)
+    for _ in range(3):
+        assert policy.evict(3, set()) is None
+        assert list(entries) == [(16, head), (48, pin)]
+        assert entries.key_reads[moved] == 1
+
+
+def test_arc_retracking_same_position_does_not_duplicate_entry():
+    head, tail = to_keys([0, 1])
+    policy, writer = ARCCachePolicy(2), make_req_context("writer")
+    for i, key in enumerate((head, tail)):
+        writer.set_offload_key_position(key, (i + 1) * 16)
+        chunk = ChunkStatus(i)
+        chunk.ref_cnt = 0
+        policy.insert(key, chunk, writer)
+    expected = [(16, head), (32, tail)]
+    for key in (head, tail):
+        ready_chunk = policy.t1[key]
+        policy.remove(key)
+        policy.insert(key, ready_chunk, writer)
+        assert policy._running_by_request[writer.req_id].entries == expected
+
+
+def test_arc_finish_with_stale_entry_does_not_corrupt_new_owner():
+    [tail] = to_keys([0])
+    policy = ARCCachePolicy(1)
+    writer, old, new = map(make_req_context, ("writer", "old", "new"))
+    for req, pos in ((writer, 32), (old, 32), (new, 16)):
+        req.set_offload_key_position(tail, pos)
+    chunk = ChunkStatus(0)
+    chunk.ref_cnt = 0
+    policy.insert(tail, chunk, writer)
+    policy.on_request_access([tail], old)
+    assert policy.evict(1, set()) == [(tail, chunk)]
+    assert policy._running_by_request[old.req_id].entries == [(32, tail)]
+    policy.insert(tail, chunk, new)
+    policy.on_request_finished(([tail],), set(), set(), old)
+    assert policy._running[tail] == {"new": 16}
 
 
 def test_lru_failed_store_retry_preserves_prefix_order():
