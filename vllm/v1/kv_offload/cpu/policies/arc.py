@@ -17,7 +17,11 @@ from vllm.v1.kv_offload.cpu.policies.base import (
 
 @dataclass(slots=True)
 class _RunningT1Keys:
-    """T1 chunks used by a request that has not finished, by position."""
+    """Position-ordered T1 entries tracked for an unfinished request.
+
+    Released keys remain as stale entries until compacted during eviction scans;
+    live ownership is authoritative in `ARCCachePolicy._running`.
+    """
 
     req_id: str
     entries: list[tuple[int, OffloadKey]] = field(default_factory=list)
@@ -71,7 +75,8 @@ class ARCCachePolicy(CachePolicy):
         self.b2: OrderedDict[OffloadKey, None] = OrderedDict()
         # T1 chunk of unfinished requests -> {req_id: token position}.
         self._running: dict[OffloadKey, dict[str, int]] = {}
-        # Unfinished requests' T1 chunks, by req_id.
+        # Unfinished requests' position-ordered T1 entries (may hold stale
+        # entries until compacted on eviction), by req_id.
         self._running_by_request: dict[str, _RunningT1Keys] = {}
 
     def _release_running(self, key: OffloadKey) -> None:
@@ -99,7 +104,7 @@ class ARCCachePolicy(CachePolicy):
             entries.append(entry)
         elif entry < entries[-1]:
             idx = bisect.bisect_left(entries, entry)
-            if idx == len(entries) or entries[idx] != entry:
+            if entries[idx] != entry:
                 entries.insert(idx, entry)
         if owners is None:
             self._running[key] = {req_context.req_id: position}
@@ -220,6 +225,13 @@ class ARCCachePolicy(CachePolicy):
         t1_iter = iter(self.t1.items())
         t2_iter = iter(self.t2.items())
         selected: set[OffloadKey] = set()
+        # Stack of (request state, stop_pos) being drained tail-first, active
+        # request ids to guard against synthetic cross-request position cycles,
+        # per-request cursor index below which entries are unvisited,
+        # per-entry resume iterators over a suspended shared key's owners, and
+        # lowest scanned indices per request for suffix compaction (stale_from
+        # is compacted on both failed and committed evictions; selected_from is
+        # merged only on commit).
         draining: list[tuple[_RunningT1Keys, int | None]] = []
         active_reqs: set[str] = set()
         cursors: dict[str, int] = {}
@@ -267,13 +279,13 @@ class ARCCachePolicy(CachePolicy):
                     entry_pos, key = state.entries[next_idx]
                     if stop_pos is not None and entry_pos <= stop_pos:
                         break
-                    if key in selected:
-                        record_from(selected_from, req_id, next_idx)
-                        idx = next_idx
-                        continue
                     owners = self._running.get(key)
                     if owners is None or owners.get(req_id) != entry_pos:
                         record_from(stale_from, req_id, next_idx)
+                        idx = next_idx
+                        continue
+                    if key in selected:
+                        record_from(selected_from, req_id, next_idx)
                         idx = next_idx
                         continue
                     chunk = self.t1[key]
@@ -375,6 +387,7 @@ class ARCCachePolicy(CachePolicy):
 
         if len(candidates) < n:
             if stale_from:
+                # Only entries already absent from self._running are dropped.
                 compact_suffixes(stale_from)
             return None
 
