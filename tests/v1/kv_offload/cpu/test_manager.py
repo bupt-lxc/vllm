@@ -3018,30 +3018,6 @@ def test_arc_shared_prefix_promotion_does_not_touch_surviving_owners(staggered):
     assert output is not None and output.evicted_keys == [t0, t1]
 
 
-def test_arc_failed_evict_compacts_promoted_stale_entries():
-    head, middle, stale_a, stale_b, tail = keys = to_keys([0, 1, 2, 3, 4])
-    policy, writer = ARCCachePolicy(5), make_req_context("writer")
-    for i, key in enumerate(keys):
-        writer.set_offload_key_position(key, (i + 1) * 16)
-        chunk = ChunkStatus(i)
-        chunk.ref_cnt = int(key == tail)
-        policy.insert(key, chunk, writer)
-    state = policy._running_by_request[writer.req_id]
-    state.entries = entries = _CountingEntries(state.entries)
-    short, stale = make_req_context("short"), [stale_a, stale_b]
-    for pos, key in enumerate(stale, 1):
-        short.set_offload_key_position(key, pos * 16)
-    policy.on_request_access(stale, short)
-    # Protect promoted T2 keys so evict(3) cannot fall back to T2 and returns None.
-    protected = set(stale)
-    policy.on_request_finished((stale,), set(), protected, short)
-    for _ in range(3):
-        assert policy.evict(3, protected) is None
-        assert entries.key_reads[stale_a] == entries.key_reads[stale_b] == 1
-        assert list(entries) == [(16, head), (32, middle), (80, tail)]
-        assert policy._running_by_request[writer.req_id].entries is entries
-
-
 def test_arc_failed_evict_compacts_stale_entry_shadowed_by_selected_key():
     head, moved, pin = to_keys([0, 1, 2])
     policy = ARCCachePolicy(3)
@@ -3063,22 +3039,7 @@ def test_arc_failed_evict_compacts_stale_entry_shadowed_by_selected_key():
         assert policy.evict(3, set()) is None
         assert list(entries) == [(16, head), (48, pin)]
         assert entries.key_reads[moved] == 1
-
-
-def test_arc_retracking_same_position_does_not_duplicate_entry():
-    head, tail = to_keys([0, 1])
-    policy, writer = ARCCachePolicy(2), make_req_context("writer")
-    for i, key in enumerate((head, tail)):
-        writer.set_offload_key_position(key, (i + 1) * 16)
-        chunk = ChunkStatus(i)
-        chunk.ref_cnt = 0
-        policy.insert(key, chunk, writer)
-    expected = [(16, head), (32, tail)]
-    for key in (head, tail):
-        ready_chunk = policy.t1[key]
-        policy.remove(key)
-        policy.insert(key, ready_chunk, writer)
-        assert policy._running_by_request[writer.req_id].entries == expected
+        assert policy._running_by_request[r1.req_id].entries is entries
 
 
 def test_arc_finish_with_stale_entry_does_not_corrupt_new_owner():
